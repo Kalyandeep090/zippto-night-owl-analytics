@@ -7,6 +7,13 @@ import streamlit as st
 
 st.set_page_config(page_title="Zippto Night Owl Analytics", layout="wide", page_icon="🦉")
 
+CITY_MAP = {
+    "blr": "Bengaluru", "bangalore": "Bengaluru", "bengaluru": "Bengaluru",
+    "bombay": "Mumbai", "mumbai": "Mumbai",
+    "gurgaon": "Gurugram", "gurugram": "Gurugram",
+    "hyd": "Hyderabad", "hyderabad": "Hyderabad",
+}
+
 @st.cache_data
 def load_data():
     df = pd.read_csv("data/clean/orders_delivered.csv", parse_dates=["created_at_ist"])
@@ -14,6 +21,13 @@ def load_data():
     exp = pd.read_csv("data/raw/experiment_assignment.csv")
     with open("data/raw/cost_sheet.json", "r", encoding="utf-8") as f:
         costs = json.load(f)
+
+    # Canonical city mapping on stores.csv
+    stores["city_clean"] = (
+        stores["city"].astype(str).str.strip().str.lower().map(CITY_MAP)
+        .fillna(stores["city"].astype(str).str.strip())
+    )
+
     # Add week number since launch (1..8) and calendar week
     launch_dt = pd.Timestamp("2026-09-28")
     df["week_label"] = df["created_at_ist"].dt.to_period("W").astype(str)
@@ -53,18 +67,42 @@ if fdf.empty:
     st.warning("No orders match the current filter selection. Please widen your filters.")
     st.stop()
 
-# Night store cost calculation for selected scope (pro-rated by selected cities & dates)
-night_stores_selected = stores[(stores["night_enabled"]) & (stores["city"].isin(cities))]
-sl_dates_in_filter = fdf[fdf["since_launch"] & fdf["is_night"]]["order_date_ist"].nunique()
-total_night_store_cost = len(night_stores_selected) * sl_dates_in_filter * NIGHT_STORE_COST if "Night" in hour_bands else 0.0
+# Night store fixed cost based on FULL calendar of selected launch weeks (including zero-order nights)
+selected_launch_weeks = [w for w in weeks if w.startswith("L-Wk ")]
+n_nights_in_scope = len(selected_launch_weeks) * 7 if selected_launch_weeks else 0
+night_stores_selected = stores[(stores["night_enabled"]) & (stores["city_clean"].isin(cities))]
+
+apply_night_cost = ("Night" in hour_bands) and (n_nights_in_scope > 0)
+single_group_selected = len(exp_groups) == 1
+
+if apply_night_cost:
+    base_night_store_cost = len(night_stores_selected) * n_nights_in_scope * NIGHT_STORE_COST
+    if single_group_selected:
+        # Allocate shared night store cost proportionally by this group's share of night orders
+        scope_night = df[
+            (df["since_launch"]) & (df["is_night"]) &
+            (df["city_clean"].isin(cities)) &
+            (df["launch_week"].isin(weeks))
+        ]
+        group_night_orders = len(scope_night[scope_night["experiment_group"].isin(exp_groups)])
+        share = group_night_orders / len(scope_night) if len(scope_night) > 0 else 0.0
+        total_night_store_cost = base_night_store_cost * share
+        st.warning(
+            f"Single experiment group selected (`{exp_groups[0]}`). "
+            f"Night store fixed cost is allocated proportionally by night order share ({share * 100:.1f}% = ₹{total_night_store_cost:,.0f})."
+        )
+    else:
+        total_night_store_cost = base_night_store_cost
+else:
+    total_night_store_cost = 0.0
+
 total_cm = fdf["cm_before_store"].sum() - total_night_store_cost
 cm_per_order = total_cm / len(fdf)
 
-# Repeat rate & On-time %
+# Repeat rate & On-time % within the filtered slice
 cust_counts = fdf.groupby("customer_id")["order_id"].count()
 repeat_rate = 100.0 * (cust_counts >= 2).mean()
 on_time_pct = 100.0 * fdf["on_time"].mean()
-refund_rate = 100.0 * fdf["refund_gmv"].sum() / fdf["gmv"].sum() if fdf["gmv"].sum() > 0 else 0.0
 
 # ---------------- KPI CARDS ----------------
 k1, k2, k3, k4, k5, k6 = st.columns(6)
@@ -72,8 +110,20 @@ k1.metric("Delivered Orders", f"{len(fdf):,}")
 k2.metric("Net GMV", f"₹{fdf['net_gmv'].sum()/1e6:.2f}M")
 k3.metric("AOV (GMV)", f"₹{fdf['gmv'].mean():,.1f}")
 k4.metric("CM / Order", f"₹{cm_per_order:,.2f}")
-k5.metric("Repeat Rate", f"{repeat_rate:.1f}%")
+k5.metric("Repeat Rate (filtered)", f"{repeat_rate:.1f}%")
 k6.metric("On-Time %", f"{on_time_pct:.1f}%")
+
+if apply_night_cost:
+    if hour_bands == ["Night"]:
+        st.caption(
+            f"Night CM includes ₹{total_night_store_cost:,.0f} fixed store cost "
+            f"({len(night_stores_selected)} night-enabled stores × {n_nights_in_scope} calendar nights × ₹{NIGHT_STORE_COST:,}, including zero-order nights)."
+        )
+    else:
+        st.caption(
+            f"Blended Day + Night CM deducts ₹{total_night_store_cost:,.0f} night store fixed cost "
+            f"({len(night_stores_selected)} stores × {n_nights_in_scope} calendar nights × ₹{NIGHT_STORE_COST:,}). Filter to 'Night' only to isolate night unit economics."
+        )
 
 st.markdown("---")
 
@@ -87,15 +137,18 @@ with c1:
         cm_before_store=("cm_before_store", "sum")
     )
     city_hb["cm_per_order"] = city_hb["cm_before_store"] / city_hb["orders"]
-    fig1 = px.bar(city_hb, x="city_clean", y="cm_per_order", color="hour_band", barmode="group",
-                  labels={"city_clean": "City", "cm_per_order": "CM before store (₹/order)", "hour_band": "Period"},
-                  text_auto=".1f", color_discrete_map={"Night": "#1f4e79", "Day": "#2e8b57"})
+    fig1 = px.bar(
+        city_hb, x="city_clean", y="cm_per_order", color="hour_band", barmode="group",
+        labels={"city_clean": "City", "cm_per_order": "CM before store (₹/order)", "hour_band": "Period"},
+        text_auto=".1f", color_discrete_map={"Night": "#1f4e79", "Day": "#2e8b57"}
+    )
     fig1.add_hline(y=0, line_dash="dash", line_color="red")
     st.plotly_chart(fig1, use_container_width=True)
 
 with c2:
     st.subheader("Experiment Novelty Effect: Night Orders / User by Week")
-    sl_n = df[(df["since_launch"]) & (df["is_night"]) & (df["city_clean"].isin(cities))].copy()
+    st.caption("Full 8-week randomized experiment view; independent of dashboard filters.")
+    sl_n = df[(df["since_launch"]) & (df["is_night"])].copy()
     if not sl_n.empty:
         n_free = exp[exp["experiment_group"] == "free_delivery"]["customer_id"].nunique()
         n_ctrl = exp[exp["experiment_group"] == "control"]["customer_id"].nunique()
@@ -105,8 +158,10 @@ with c2:
                 wk[col] = 0
         wk["lift_pct"] = 100.0 * ((wk["free_delivery"] / n_free) - (wk["control"] / n_ctrl)) / (wk["control"] / n_ctrl).replace(0, np.nan)
         wk = wk.reset_index().sort_values("launch_week")
-        fig2 = px.line(wk, x="launch_week", y="lift_pct", markers=True,
-                       labels={"launch_week": "Launch Week", "lift_pct": "Lift % (Free Delivery vs Control)"})
+        fig2 = px.line(
+            wk, x="launch_week", y="lift_pct", markers=True,
+            labels={"launch_week": "Launch Week", "lift_pct": "Lift % (Free Delivery vs Control)"}
+        )
         fig2.add_hline(y=0, line_dash="dash", line_color="red")
         st.plotly_chart(fig2, use_container_width=True)
 
